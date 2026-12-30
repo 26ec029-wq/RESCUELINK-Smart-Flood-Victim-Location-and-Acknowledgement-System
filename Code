@@ -1,0 +1,169 @@
+#include <SoftwareSerial.h>
+#include <TinyGPS++.h>
+
+// Victim and emergency contact details
+const char VICTIM_ID[] = "FG001";
+const char CONTACT_NO[] = "+91XXXXXXXXXX";
+
+// Time settings
+const unsigned long GPS_WAIT_MS = 60000UL;
+const unsigned long ACK_WAIT_MS = 120000UL;
+const byte MAX_RETRIES = 2;
+
+// Pin connections
+const byte PIN_SOS = 2;
+const byte PIN_GREEN = 5;
+const byte PIN_RED = 6;
+const byte PIN_BUZZER = 7;
+
+// GPS and GSM serial connections
+SoftwareSerial gpsSerial(3, 4); // RX=D3, TX=D4
+SoftwareSerial gsmSerial(8, 9); // RX=D8, TX=D9
+
+TinyGPSPlus gps;
+
+// LED control function
+void setLeds(bool green, bool red) {
+  digitalWrite(PIN_GREEN, green);
+  digitalWrite(PIN_RED, red);
+}
+
+// Send AT commands to GSM
+void sendAT(const char *cmd) {
+  gsmSerial.println(cmd);
+  delay(500);
+
+  while (gsmSerial.available()) {
+    gsmSerial.read();
+  }
+}
+
+// Get GPS location
+bool getFix() {
+  gpsSerial.listen();
+
+  unsigned long t0 = millis();
+
+  while (millis() - t0 < GPS_WAIT_MS) {
+    while (gpsSerial.available()) {
+      gps.encode(gpsSerial.read());
+    }
+
+    if (gps.location.isValid()) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Send emergency SMS
+void sendAlert(bool haveFix) {
+  gsmSerial.listen();
+
+  gsmSerial.print("AT+CMGS=\"");
+  gsmSerial.print(CONTACT_NO);
+  gsmSerial.println("\"");
+
+  delay(500);
+
+  gsmSerial.println("RESCUELINK EMERGENCY ALERT");
+
+  gsmSerial.print("SOS - ");
+  gsmSerial.println(VICTIM_ID);
+
+  gsmSerial.println("Emergency: Flood assistance required");
+
+  if (haveFix) {
+    gsmSerial.print("Lat: ");
+    gsmSerial.println(gps.location.lat(), 6);
+
+    gsmSerial.print("Lon: ");
+    gsmSerial.println(gps.location.lng(), 6);
+  } else {
+    gsmSerial.println("Location: not available");
+  }
+
+  gsmSerial.write(26); // Ctrl+Z ends SMS
+
+  delay(3000);
+}
+
+// Wait for acknowledgement SMS
+bool waitForAck() {
+  String buf = "";
+
+  unsigned long t0 = millis();
+
+  while (millis() - t0 < ACK_WAIT_MS) {
+
+    while (gsmSerial.available()) {
+      buf += (char)gsmSerial.read();
+    }
+
+    String up = buf;
+    up.toUpperCase();
+
+    if (up.indexOf(CONTACT_NO) >= 0 &&
+        up.indexOf(String("ACK ") + VICTIM_ID) >= 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Main emergency alert process
+void runAlert() {
+
+  setLeds(false, false);
+
+  for (byte i = 0; i <= MAX_RETRIES; i++) {
+
+    bool fix = getFix();
+
+    sendAlert(fix);
+
+    if (waitForAck()) {
+      setLeds(true, false);
+      return;
+    }
+  }
+
+  setLeds(false, true); // Acknowledgement pending
+}
+
+// Initial setup
+void setup() {
+
+  pinMode(PIN_SOS, INPUT_PULLUP);
+
+  pinMode(PIN_GREEN, OUTPUT);
+  pinMode(PIN_RED, OUTPUT);
+
+  pinMode(PIN_BUZZER, OUTPUT);
+
+  digitalWrite(PIN_BUZZER, LOW);
+
+  gpsSerial.begin(9600);
+  gsmSerial.begin(9600);
+
+  gsmSerial.listen();
+
+  sendAT("AT");
+  sendAT("AT+CMGF=1");
+  sendAT("AT+CNMI=2,2,0,0,0");
+}
+
+// Main loop
+void loop() {
+
+  if (digitalRead(PIN_SOS) == LOW) {
+
+    delay(1000); // Simple hold-time check
+
+    if (digitalRead(PIN_SOS) == LOW) {
+      runAlert();
+    }
+  }
+}
